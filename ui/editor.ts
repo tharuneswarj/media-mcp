@@ -1,9 +1,11 @@
 /**
- * The full-screen image editor: paint an area or sketch on the image, say what to change, pick a
- * shape or a transparent background, press Apply, and go again on the result.
+ * The image editor, in Claude and on the library page: paint an area or sketch on the image, say what
+ * to change, and press Apply. Each result is saved as the next version, so nothing is lost by closing.
  */
-import type { CardJob } from "../src/tools/card.js";
-import { app, button, el, finished, load, MAX_POLL_FAILURES, pause, readJobs } from "./shared.js";
+import type { CardJob, CardVersion } from "../src/tools/card.js";
+import { button, el, icon, pause, press, setSource, versionName } from "./dom.js";
+import { finished, MAX_POLL_FAILURES, readJobs, showVersion, textOf, type Host } from "./shared.js";
+import { VersionList } from "./versions.js";
 
 type Size = "1K" | "2K" | "4K";
 type Tool = "area" | "sketch";
@@ -14,8 +16,9 @@ const POLL_MS = 2_000;
 const MASK_MIN_SIDE = 512, MASK_MAX_SIDE = 2048, MASK_MAX_RATIO = 8;
 const MARKED_MAX_SIDE = 1536;
 const RED = "#ff2d2d";
+const TABS = ["Draw", "Shape", "Size", "Background"];
 
-export function strokePath(g: CanvasRenderingContext2D, s: Stroke, w: number, h: number): void {
+function strokePath(g: CanvasRenderingContext2D, s: Stroke, w: number, h: number): void {
   g.lineCap = g.lineJoin = "round";
   g.lineWidth = s.width * w;
   g.beginPath();
@@ -73,69 +76,93 @@ function hasTransparency(image: ImageBitmap): boolean {
   return g.getImageData(0, 0, 64, 64).data.some((v, i) => i % 4 === 3 && v < 16);
 }
 
-function choice(label: string, options: [value: string, text: string][]): [HTMLElement, HTMLSelectElement] {
-  const wrap = el("label", "choice", label);
-  const select = el("select");
-  for (const [value, text] of options) {
-    const o = el("option", "", text);
-    o.value = value;
-    select.append(o);
+/** A row of choices, one of them pressed. */
+class Segments {
+  private buttons: HTMLButtonElement[];
+  readonly element: HTMLElement;
+  constructor(label: string, options: readonly string[], public value: string, private changed: () => void) {
+    this.buttons = options.map((o) => {
+      const b = el("button", "", o);
+      b.type = "button";
+      b.addEventListener("click", () => { this.value = o; this.changed(); });
+      return b;
+    });
+    this.element = el("div", "segments", ...this.buttons);
+    this.element.setAttribute("role", "group");
+    this.element.setAttribute("aria-label", label);
   }
-  wrap.append(select);
-  return [wrap, select];
+  refresh(disabled = false): void {
+    for (const b of this.buttons) { press(b, b.textContent === this.value); b.disabled = disabled; }
+  }
 }
 
-/** Opens the editor, and resolves with the id of the job to show once the user goes back. */
-export async function openEditor(start: CardJob): Promise<string> {
-  const setup = start.editor;
-  if (!setup) return start.job_id;
-  const versions: CardJob[] = [start];
-  let current = 0, image: ImageBitmap | undefined, sourceTransparent = false, busy = false;
-  let running: string | undefined; // the edit in flight, shown in the card if the user leaves early
-  let strokes: Stroke[] = [], tool: Tool = "area", showing = 0;
+export interface Editor { element: HTMLElement; destroy(): void }
 
-  const view = el("section", "editor");
-  view.setAttribute("aria-label", "Image editor");
-  const stage = el("div", "stage");
+/** `job` must have a picture. `close` is called by the button; the owner of the page then takes the editor away. */
+export function openEditor(host: Host, job: CardJob, opts: { title: string; close: () => void; done?: string }): Editor {
+  const setup = job.editor;
+  if (!setup || !job.picture) throw new Error("This image can't be edited.");
+  let picture = job.picture, strokes: Stroke[] = [], tool: Tool = "area", tab = TABS[0];
+  let image: ImageBitmap | undefined, original: ImageBitmap | undefined, seeThrough = false, comparing = false;
+  let busy: string | undefined; // the request being made
+  let turn = 0, loading = false, gone = false;
+  const bitmap = async (v: CardVersion, small = false) => createImageBitmap(await host.load(job.job_id, v, small));
+
   const [board] = canvas(1, 1);
   board.setAttribute("role", "img");
-  const status = el("p", "status");
+  const tag = el("span", "tag", "Original"), note = el("p", "note");
+  const stage = el("div", "stage", board, note, tag);
+  const status = el("span", "status");
   status.setAttribute("role", "status");
-  stage.append(board);
+  const label = el("strong", "phone");
+  const list = new VersionList<CardVersion & { key: string }>(
+    (img, v) => void host.load(job.job_id, v, true).then((blob) => setSource(img, blob), () => undefined),
+    (i) => void pick(i),
+  );
 
-  const back = button("Back to chat", () => void app.requestDisplayMode({ mode: "inline" }).catch(() => undefined).then(() => close()));
-  const history = el("div", "versions");
-  const top = el("div", "bar");
-  top.append(back, history);
-
-  const tools = { area: button("Paint area", () => setTool("area")), sketch: button("Sketch", () => setTool("sketch")) };
+  const tabs = new Segments("Tools", TABS, tab, () => { tab = tabs.value; refresh(); });
+  tabs.element.classList.add("tabs");
+  const tools = { area: button("Paint area", () => setTool("area"), { icon: "area" }), sketch: button("Sketch", () => setTool("sketch"), { icon: "pencil" }) };
   const brush = el("input");
   Object.assign(brush, { type: "range", min: "2", max: "25", value: "8" });
   brush.setAttribute("aria-label", "Brush size");
-  const undo = button("Undo", () => { strokes.pop(); refresh(); });
-  const clear = button("Clear", () => { strokes = []; refresh(); });
-  const drawing = el("div", "bar");
-  drawing.append(tools.area, tools.sketch, brush, undo, clear);
+  const undo = button("Undo", () => { strokes.pop(); refresh(); }, { icon: "undo", className: "flat" });
+  const compare = button("Compare", () => undefined, { icon: "eye", className: "compare wide" });
+  compare.title = "Hold to see the original";
+  const draw = el("div", "group draw", tools.area, tools.sketch, brush, undo, compare);
 
   const text = el("textarea");
-  text.rows = 2;
   text.maxLength = 4000;
+  text.enterKeyHint = "done";
   text.setAttribute("aria-label", "What to change");
   text.addEventListener("input", () => refresh());
-  const [shapeBox, shape] = choice("Shape", [["", "Same"], ...setup.shapes.map((s): [string, string] => [s, s])]);
-  const [sizeBox, size] = choice("Size", Object.keys(setup.prices).map((s) => [s, s]));
-  const clearBox = el("label", "check");
-  const transparent = el("input");
-  transparent.type = "checkbox";
-  clearBox.append(transparent, "Transparent background");
-  for (const input of [shape, size, transparent]) input.addEventListener("change", () => refresh());
-  const apply = button("Apply", () => void run());
-  apply.className = "primary";
-  const options = el("div", "bar");
-  options.append(shapeBox, sizeBox, clearBox, apply);
-  const panel = el("div", "panel");
-  panel.append(drawing, text, options, status);
-  view.append(top, stage, panel);
+  text.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    if (matchMedia("(pointer: coarse)").matches) text.blur(); // on a phone, Enter only puts the keyboard away
+    else void run();
+  });
+  const apply = button("Apply", () => void run(), { className: "solid" });
+  const problem = el("p", "bad");
+  problem.setAttribute("role", "alert");
+  const ask = el("div", "ask", problem, text, apply);
+
+  const shape = new Segments("Shape", ["Same", ...setup.shapes], "Same", () => refresh());
+  const size = new Segments("Size", Object.keys(setup.prices), "1K", () => refresh());
+  const cut = el("input");
+  cut.type = "checkbox";
+  cut.addEventListener("change", () => refresh());
+  const cutBox = el("label", "tick cut", cut, "Remove background");
+  const options = el("div", "options",
+    el("div", "group shape", el("span", "quiet wide", "Shape"), shape.element), el("div", "group size", el("span", "quiet wide", "Size"), size.element), cutBox);
+
+  const work = el("div", "work", el("div", "head", el("h2", "wide", "Versions"), label, status), stage, list.element, tabs.element, draw, options, ask);
+  const title = el("h1", "", opts.title);
+  const view = el("section", "editor", el("header", "", title, opts.done ? button(opts.done, opts.close) : button("Close the editor", opts.close, { icon: "close", iconOnly: true, className: "flat" })), work);
+  view.setAttribute("aria-label", "Image editor");
+
+  const phone = matchMedia("(max-width: 720px)");
+  phone.addEventListener("change", refresh);
 
   function setTool(next: Tool): void {
     tool = next;
@@ -143,10 +170,12 @@ export async function openEditor(start: CardJob): Promise<string> {
   }
 
   function paint(): void {
-    if (!image) return;
+    const from = comparing && original ? original : image;
+    board.hidden = !from;
+    if (!from) return;
     const ratio = window.devicePixelRatio || 1;
-    const fit = Math.min(stage.clientWidth / image.width, stage.clientHeight / image.height);
-    const w = Math.max(1, image.width * fit), h = Math.max(1, image.height * fit);
+    const fit = Math.min(stage.clientWidth / from.width, stage.clientHeight / from.height);
+    const w = Math.max(1, from.width * fit), h = Math.max(1, from.height * fit);
     board.style.width = `${w}px`;
     board.style.height = `${h}px`;
     if (board.width !== Math.round(w * ratio) || board.height !== Math.round(h * ratio)) {
@@ -156,101 +185,126 @@ export async function openEditor(start: CardJob): Promise<string> {
     const g = board.getContext("2d") as CanvasRenderingContext2D;
     g.clearRect(0, 0, board.width, board.height);
     g.imageSmoothingQuality = "high";
-    g.drawImage(image, 0, 0, board.width, board.height);
-    drawMarks(g, strokes, board.width, board.height);
+    g.drawImage(from, 0, 0, board.width, board.height);
+    if (!comparing) drawMarks(g, strokes, board.width, board.height);
   }
 
   function refresh(): void {
-    const ready = !busy && !!image;
-    const cutOut = transparent.checked && !sourceTransparent;
-    for (const [name, b] of Object.entries(tools)) b.setAttribute("aria-pressed", String(name === tool));
-    for (const b of [...Object.values(tools), brush, text, shape, size, transparent]) b.disabled = !ready;
-    undo.disabled = clear.disabled = !ready || !strokes.length;
-    text.placeholder = strokes.length ? "What should change in the marked area?" : "What should change?";
-    apply.textContent = `Apply · ${setup?.prices[size.value as Size] ?? ""}`;
-    apply.disabled = !ready || !(text.value.trim() || (!strokes.length && (shape.value || cutOut)));
-    history.replaceChildren(...(versions.length < 2 ? [] : versions.map((_, i) => {
-      const b = button(i ? `Edit ${i}` : "Original", () => void show(i));
-      b.setAttribute("aria-pressed", String(i === current));
-      b.disabled = busy;
-      return b;
-    })));
+    const ready = busy === undefined && !!image && !loading;
+    work.dataset.tab = tab;
+    list.element.classList.toggle("strip", phone.matches);
+    tabs.refresh();
+    for (const [name, b] of Object.entries(tools)) { press(b, name === tool); b.disabled = !ready; }
+    for (const input of [brush, text, cut]) input.disabled = !ready;
+    shape.refresh(!ready);
+    size.refresh(!ready);
+    undo.hidden = !strokes.length;
+    undo.disabled = !ready;
+    compare.hidden = picture.shown === 0;
+    cutBox.hidden = seeThrough;
+    tag.hidden = !comparing;
+    text.placeholder = strokes.length ? "Change in the marked area" : "What should change?";
+    (apply.firstChild as Element).textContent = `Apply ${setup?.prices[size.value as Size] ?? ""}`;
+    apply.disabled = !ready || !(text.value.trim() || (!strokes.length && (shape.value !== "Same" || cut.checked)));
+    stage.classList.toggle("busy", busy !== undefined);
+    status.classList.toggle("busy", busy !== undefined);
+    status.replaceChildren(...(busy !== undefined ? [`Making ${versionName(picture.versions.length).toLowerCase()}`] : [icon("check"), "Saved"]));
+    label.textContent = versionName(picture.shown);
+    list.update(picture.versions.map((v) => ({ ...v, key: v.filePath })), picture.shown, busy, busy !== undefined);
     paint();
   }
 
-  async function show(index: number): Promise<void> {
-    const mine = ++showing;
-    const job = versions[index];
-    current = index;
-    image = undefined;
+  /** Draw the shown version. The one before it stays visible until it is there. */
+  async function show(): Promise<void> {
+    const mine = ++turn, version = picture.versions[picture.shown];
+    loading = true;
     strokes = [];
-    status.textContent = "Loading the image";
     refresh();
     try {
-      const bitmap = await createImageBitmap(await load(job.job_id, 0, job.files[0], () => undefined));
-      if (mine !== showing) return;
-      image = bitmap;
-      board.setAttribute("aria-label", job.prompt);
-      const long = Math.max(bitmap.width, bitmap.height);
+      if (!image) void bitmap(version, true).then((small) => { if (loading && mine === turn && !gone) { image = small; paint(); } }, () => undefined);
+      const full = await bitmap(version);
+      if (mine !== turn || gone) return;
+      image = full;
+      if (!picture.shown) original = full;
+      board.setAttribute("aria-label", `${opts.title}, ${versionName(picture.shown).toLowerCase()}`);
+      const long = Math.max(full.width, full.height);
       size.value = long > 3000 ? "4K" : long > 1500 ? "2K" : "1K";
-      shape.value = "";
-      transparent.checked = sourceTransparent = hasTransparency(bitmap);
-      status.textContent = "";
+      shape.value = "Same";
+      cut.checked = false;
+      seeThrough = hasTransparency(full);
+      note.textContent = "";
     } catch {
-      if (mine === showing) status.textContent = "The image could not be loaded.";
+      if (mine !== turn) return;
+      image = undefined;
+      note.textContent = "The image could not be loaded.";
     }
+    loading = false;
     refresh();
+  }
+
+  async function pick(index: number): Promise<void> {
+    if (index === picture.shown || busy !== undefined) return;
+    const before = picture.shown;
+    picture = { ...picture, shown: index };
+    problem.textContent = "";
+    const shown = show();
+    try {
+      await showVersion(host, job.job_id, picture.versions[index]);
+      await shown;
+    } catch {
+      problem.textContent = "Couldn't switch the version.";
+      picture = { ...picture, shown: before };
+      void show();
+    }
   }
 
   async function run(): Promise<void> {
-    if (!image || busy) return;
-    const source = versions[current];
-    busy = true;
-    status.classList.remove("error");
-    status.textContent = "Making your edit";
-    stage.classList.add("busy");
+    if (!image || apply.disabled) return;
+    const words = text.value.trim();
+    const args = {
+      job_id: job.job_id, index: 0, path: picture.versions[picture.shown].filePath, resolution: size.value,
+      ...(words ? { instruction: words } : {}),
+      ...(shape.value === "Same" ? {} : { aspect_ratio: shape.value }),
+      ...(cut.checked ? { transparent: true, remove_background: true } : seeThrough ? { transparent: true } : {}),
+      ...markup(image, strokes, shape.value !== "Same"),
+    };
+    busy = words || [cut.checked && "Remove the background", shape.value !== "Same" && `Reshape to ${shape.value}`].filter(Boolean).join(", ");
+    problem.textContent = "";
     refresh();
     try {
-      const r = await app.callServerTool({
-        name: "media_card_edit",
-        arguments: {
-          job_id: source.job_id, index: 0, resolution: size.value,
-          ...(text.value.trim() ? { instruction: text.value.trim() } : {}),
-          ...(shape.value ? { aspect_ratio: shape.value } : {}),
-          ...(transparent.checked ? { transparent: true, remove_background: !sourceTransparent } : {}),
-          ...markup(image, strokes, !!shape.value),
-        },
-      });
-      const reply = r.content?.find((c) => c.type === "text")?.text ?? "";
-      if (r.isError) throw new Error(reply.replace(/^Error: /, ""));
-      running = (JSON.parse(reply) as { job_id: string }).job_id;
-      const job = await wait(running);
-      if (job.error || !job.files.length) throw new Error(job.error ?? "The edit made no image.");
-      versions.push(job);
+      const r = await host.call("media_card_edit", args);
+      if (r.isError) throw new Error(textOf(r).replace(/^Error: /, ""));
+      await follow((JSON.parse(textOf(r)) as { job_id: string }).job_id);
       text.value = "";
-      busy = false;
-      void app.updateModelContext({ content: [{ type: "text", text: `The user edited an image in the editor (${job.prompt}). The latest version is ${job.files[0].filePath}. Use it when they refer to this image.` }] }).catch(() => undefined);
-      await show(versions.length - 1);
     } catch (e) {
       // The marks and the text stay, so the user can adjust and try again.
-      status.classList.add("error");
-      status.textContent = e instanceof Error ? e.message : "The edit didn't go through.";
+      problem.textContent = e instanceof Error ? e.message : "The edit didn't go through.";
     }
-    busy = false;
-    running = undefined;
-    stage.classList.remove("busy");
-    refresh();
+    busy = undefined;
+    if (!gone) refresh();
   }
 
-  async function wait(jobId: string): Promise<CardJob> {
-    for (let failures = 0; ;) {
+  /** Wait for an edit, then show it. */
+  async function follow(editId: string): Promise<void> {
+    for (let failures = 0; !gone;) {
+      let now: CardJob | undefined, edit: CardJob | undefined;
       try {
-        const [job] = await readJobs([jobId]);
+        const jobs = await readJobs(host, [job.job_id, editId]);
+        now = jobs.find((j) => j.job_id === job.job_id);
+        edit = jobs.find((j) => j.job_id === editId);
         failures = 0;
-        if (!job) throw new Error("gone");
-        if (finished(job)) return job;
       } catch {
-        if (++failures >= MAX_POLL_FAILURES) throw new Error("Can't reach the media server. If the edit finishes, it still saves to your media folder.");
+        if (++failures >= MAX_POLL_FAILURES) throw new Error("Can't reach the media server. If the edit finishes, it is still saved.");
+      }
+      if (gone) return;
+      if (edit && finished(edit)) {
+        if (edit.error) throw new Error(edit.error);
+        if (!now?.picture) throw new Error("The image has been moved or deleted.");
+        picture = now.picture;
+        busy = undefined;
+        host.told?.(picture.versions[picture.shown]);
+        await show();
+        return;
       }
       await pause(POLL_MS);
     }
@@ -262,7 +316,7 @@ export async function openEditor(start: CardJob): Promise<string> {
     return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height];
   };
   board.addEventListener("pointerdown", (e) => {
-    if (!image || busy || e.button) return;
+    if (!image || busy !== undefined || loading || comparing || e.button || stroke) return;
     e.preventDefault();
     board.setPointerCapture(e.pointerId);
     // A sketch line is a quarter of the area brush, so one slider suits both.
@@ -277,21 +331,25 @@ export async function openEditor(start: CardJob): Promise<string> {
   });
   for (const end of ["pointerup", "pointercancel"]) board.addEventListener(end, () => { stroke = undefined; });
 
-  let close = () => {};
-  const closed = new Promise<void>((resolve) => { close = resolve; });
+  const hold = async (on: boolean) => {
+    if (on === comparing) return;
+    comparing = on;
+    if (on && !original) original = await bitmap(picture.versions[0]).catch(() => undefined);
+    tag.hidden = !comparing || !original;
+    paint();
+  };
+  compare.addEventListener("pointerdown", (e) => { if (!e.button) { compare.setPointerCapture(e.pointerId); void hold(true); } });
+  for (const end of ["pointerup", "pointercancel", "blur", "keyup"]) compare.addEventListener(end, () => void hold(false));
+  compare.addEventListener("keydown", (e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); void hold(true); } });
+
   const watch = new ResizeObserver(paint);
   watch.observe(stage);
-  const onMode = () => { if (app.getHostContext()?.displayMode === "inline") close(); };
-
-  const granted = await app.requestDisplayMode({ mode: "fullscreen" }).catch(() => undefined);
-  document.body.classList.toggle("fullscreen", granted?.mode === "fullscreen");
-  document.body.append(view);
-  document.addEventListener("displaymode", onMode);
-  void show(0);
-  await closed;
-  document.removeEventListener("displaymode", onMode);
-  watch.disconnect();
-  view.remove();
-  document.body.classList.remove("fullscreen");
-  return running ?? versions[current].job_id;
+  void show();
+  const { making } = picture;
+  if (making) { // started before the editor was closed
+    busy = making.note;
+    refresh();
+    follow(making.job_id).catch((e: Error) => { problem.textContent = e.message; }).finally(() => { busy = undefined; if (!gone) refresh(); });
+  }
+  return { element: view, destroy() { gone = true; watch.disconnect(); phone.removeEventListener("change", refresh); view.remove(); } };
 }

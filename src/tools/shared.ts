@@ -113,7 +113,7 @@ export async function saveResult(
   opts: {
     kind: MediaKind; prefix: string; outputDir?: string;
     params: Record<string, unknown>; estimatedCost: number;
-    jobId?: string; sessionId?: string; sourceFiles?: string[]; variantIndex?: number;
+    jobId?: string; sessionId?: string; sourceFiles?: string[]; versionOf?: string; variantIndex?: number;
   }
 ): Promise<SavedMedia[]> {
   const saved: SavedMedia[] = [];
@@ -126,6 +126,7 @@ export async function saveResult(
       prefix: opts.prefix,
       outputDir: opts.outputDir,
       index: opts.variantIndex ?? (result.media.length > 1 ? i : undefined),
+      versionOf: opts.versionOf,
     });
     await deps.storage.writeSidecar(file.filePath, {
       prompt: result.prompt,
@@ -149,6 +150,8 @@ export async function runInteractiveImage(
     makePromise: () => Promise<GenResult>;
     prefix: string; outputDir?: string; prompt: string; model: string;
     estimatedCost: number; params: Record<string, unknown>; sourceFiles?: string[];
+    /** The one image this is an edit of. The result becomes its next version, unless it goes to a folder of its own. */
+    versionOf?: string;
     /** Extra fields surfaced in BOTH the pending and complete responses (e.g. enhanced_prompt). */
     extra?: Record<string, unknown>;
     /** How long to wait before answering "pending"; 0 answers at once. */
@@ -157,15 +160,16 @@ export async function runInteractiveImage(
     after?: (result: GenResult, saved: SavedMedia[]) => Promise<Record<string, unknown>>;
   }
 ): Promise<ToolResult> {
+  const versionOf = opts.outputDir ? undefined : opts.versionOf;
   const job = await deps.registry.create({
     kind: "image-bg", model: opts.model, prompt: opts.prompt, estimatedCost: opts.estimatedCost,
-    meta: { prefix: opts.prefix, outputDir: opts.outputDir, params: opts.params },
+    meta: { prefix: opts.prefix, outputDir: opts.outputDir, params: opts.params, versionOf },
   });
   await startJob(deps, job, async () => {
     const result = await generateWithRetries(deps, job.id, opts.makePromise);
     const saved = await saveResult(deps, result, {
       kind: "image", prefix: opts.prefix, outputDir: opts.outputDir, params: opts.params,
-      estimatedCost: opts.estimatedCost, jobId: job.id, sourceFiles: opts.sourceFiles,
+      estimatedCost: opts.estimatedCost, jobId: job.id, sourceFiles: opts.sourceFiles, versionOf,
     });
     return { outputs: saved.map((s) => s.filePath), meta: { text: result.textResponse, ...(await opts.after?.(result, saved)) } };
   });

@@ -134,7 +134,7 @@ try {
 
   let first;
   await check("all tools and the card are served", async () => {
-    assert.equal((await mcp.listTools()).tools.length, 22);
+    assert.equal((await mcp.listTools()).tools.length, 23);
     assert.match(mcp.getInstructions(), /uploads it at http/);
     const { resources } = await mcp.listResources();
     assert.match((await mcp.readResource({ uri: resources[0].uri })).contents[0].text, /<html/i);
@@ -230,9 +230,14 @@ try {
     assert.equal(await (await put("name=..%2F..%2Fmy photo.png")).text(), "uploads/my photo.png");
     assert.equal(await (await put("name=pose.png&folder=mascot")).text(), "uploads/mascot/pose.png");
     assert.equal(await (await put("name=clip.mp4", VIDEO)).text(), "uploads/clip.mp4");
-    const page = await (await go("/")).text();
-    assert.match(page, /uploads\/my photo\.png/);
-    const clip = /data-url="([^"]*clip\.mp4[^"]*)"/.exec(page)[1].replaceAll("&#38;", "&");
+    const items = async () => (await (await go("/api/library")).json()).items, find = async (path) => (await items()).find((i) => i.versions.some((v) => v.path === path));
+    assert.match(await (await go("/")).text(), /uploads\/my photo\.png/, "the page comes with its data");
+    assert.ok(await find("uploads/my photo.png"));
+    assert.equal((await fetch(`${BASE}/api/library`)).status, 401);
+    assert.equal((await go("/f/uploads/my%20photo.png")).status, 200, "the signed-in owner needs no link");
+    assert.equal((await fetch(`${BASE}/f/uploads/my%20photo.png`)).status, 403);
+    assert.equal((await go("/f/brands.json")).status, 404);
+    const clip = await (await go("/api/link?path=uploads/clip.mp4")).text();
     const part = await fetch(clip, { headers: { range: "bytes=100-199" } });
     assert.equal(part.status, 206);
     assert.equal(part.headers.get("content-range"), `bytes 100-199/${VIDEO.length}`);
@@ -246,22 +251,46 @@ try {
     assert.equal(bad.status, 400);
     assert.match(await (await put("name=my photo.png")).text(), /^uploads\/my photo-\w{6}\.png$/, "a second file with the same name keeps both");
     const act = (method, body, origin = BASE) => go("/api/files", { method, headers: { origin, "content-type": "application/json" }, body: JSON.stringify(body) });
-    assert.equal((await act("PATCH", { paths: ["uploads/clip.mp4"], folder: "x" }, "https://evil.example")).status, 403);
-    assert.equal((await act("PATCH", { paths: [] })).status, 400);
-    assert.equal((await act("PATCH", { paths: ["uploads/clip.mp4", first.files[0].filePath], folder: "Tests/one" })).status, 204);
-    assert.match(await (await go("/")).text(), /Tests-one/);
-    const inside = await (await go("/?folder=Tests-one")).text();
-    assert.match(inside, /uploads\/clip\.mp4/);
-    assert.doesNotMatch(await (await go("/?folder=Tests-one&kind=image")).text(), /clip\.mp4/);
+    assert.equal((await act("PATCH", { ids: ["uploads/clip.mp4"], folder: "x" }, "https://evil.example")).status, 403);
+    assert.equal((await act("PATCH", { ids: [] })).status, 400);
+    assert.equal((await act("PATCH", { ids: ["uploads/clip.mp4", first.files[0].filePath], folder: "Tests/one" })).status, 204);
+    assert.equal((await find("uploads/clip.mp4")).folder, "Tests-one");
+
+    // The first image was edited above: once as a session with two turns, once by Claude, once in the editor.
+    const lamp = await find(first.files[0].filePath);
+    assert.deepEqual(lamp.versions.map((v) => v.note), ["a lamp", "warmer", "cooler", "bluer", "add a cat"]);
+    assert.deepEqual([lamp.folder, lamp.shown, lamp.versions[3].from], ["Tests-one", 4, 0]);
+    const tool = (name, args) => go("/api/tool", { method: "POST", headers: { origin: BASE, "content-type": "application/json" }, body: JSON.stringify({ name, args }) });
+    assert.equal((await tool("media_generate_image", { prompt: "x" })).status, 404, "the page can only use the editor's tools");
+    assert.equal((await act("PATCH", { ids: [lamp.id], shown: lamp.versions[1].path, favourite: true })).status, 204);
+    const opened = JSON.parse((await (await tool("media_open_editor", { image_path: lamp.versions[0].path })).json()).content[0].text).job_id;
+    const picture = async () => (await (await tool("media_card_state", { job_ids: [opened] })).json()).structuredContent.jobs[0].picture;
+    assert.equal((await picture()).shown, 1, "the editor opens on the version picked in the library");
+    const started = JSON.parse((await (await tool("media_card_edit", { job_id: opened, index: 0, instruction: "BRIEF change", resolution: "1K" })).json()).content[0].text).job_id;
+    assert.equal((await find(lamp.id)).making, "BRIEF change");
+    await finished(started);
+    const after = await find(lamp.id);
+    assert.deepEqual([after.versions.length, after.shown, after.favourite, after.making], [6, 5, true, undefined]);
+    assert.match((await tool("media_card_edit", { nonsense: 1 })).headers.get("content-type"), /json/);
+
+    assert.equal((await act("PATCH", { ids: [lamp.id], deleted: true })).status, 204);
+    assert.ok((await find(lamp.id)).deleted);
+    assert.ok((await call("media_edit_image", { prompt: "x", image_path: lamp.versions[2].path })).isError, "Claude can't use a deleted file");
+    assert.equal((await act("PATCH", { ids: [lamp.id], deleted: false })).status, 204);
+    assert.equal((await find(lamp.id)).versions.length, 6, "restoring brings every version back");
     assert.match((await call("media_list_media", { output_dir: "Tests-one" })).text, /clip\.mp4/, "Claude can list a library folder");
     const saved = await call("media_generate_image", { prompt: "for a folder", output_dir: "Lamps" });
-    assert.match(await (await go("/?folder=Lamps")).text(), new RegExp(saved.data.files[0].filename), "Claude can save into one");
+    assert.equal((await find(saved.data.files[0].filePath)).folder, "Lamps", "Claude can save into one");
     assert.equal((await fetch(first.files[0].url)).status, 200, "moving a file keeps its links");
-    const small = await fetch(first.files[0].url.replace("/f/", "/t/"));
-    assert.equal(small.headers.get("content-type"), "image/webp");
+    const thumbnail = await fetch(first.files[0].url.replace("/f/", "/t/"));
+    assert.equal(thumbnail.headers.get("content-type"), "image/webp");
     assert.equal((await fetch(first.files[0].url.replace("/f/", "/t/").replace(/s=.{4}/, "s=AAAA"))).status, 403);
-    assert.equal((await act("DELETE", { paths: ["uploads/my photo.png"] })).status, 204);
-    assert.doesNotMatch(await (await go("/")).text(), /uploads\/my photo\.png/);
+    assert.equal((await act("DELETE", { ids: ["uploads/my photo.png"] })).status, 204);
+    assert.ok(await find("uploads/my photo.png"), "only what is in Deleted can be deleted for good");
+    await act("PATCH", { ids: ["uploads/my photo.png"], deleted: true });
+    assert.equal((await act("DELETE", { ids: ["uploads/my photo.png"] })).status, 204);
+    assert.equal(await find("uploads/my photo.png"), undefined);
+    assert.equal((await go("/f/uploads/my%20photo.png")).status, 404);
 
     const kept = browser(); // the same sign-in, as if the cookie had been copied elsewhere
     kept.jar.set("__Host-media-session", go.jar.get("__Host-media-session"));

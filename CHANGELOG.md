@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.4.0 — 2026-12-26
+
+### Added
+- Versions: every edit is kept as a version of the same picture, with the original always there. Closing the editor, or the card reloading, no longer loses the edit. One that is still running finishes and shows up in the card. Pick any version to make it the current one.
+- Library page: the same editor as in Claude, search, favourites, and a Deleted view with undo. A picture and its versions are one tile. Laid out for computer and phone.
+- "Open in library" on an image card, in the Cloudflare version.
+
+### Changed
+- Deleting in the library moves files to Deleted first. Only "Delete for good" removes them from storage.
+- Cloudflare: a database migration joins earlier edits to the picture they came from. `npm run deploy` applies it.
+
 ## 3.3.0 — 2026-12-25
 
 ### Added

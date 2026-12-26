@@ -61,6 +61,15 @@ export interface MediaListing {
   promptSnippet?: string; // from sidecar, if present
 }
 
+/** One version of a picture that may have been edited. */
+export interface MediaVersion {
+  filePath: string;
+  mimeType: string;
+  size: number;
+  shown: boolean;
+  sidecar?: Sidecar;
+}
+
 // ── Jobs ─────────────────────────────────────────────────────────────────────
 // "opened" is a local image the user opened in the editor: free, already complete.
 // "video-veo" is only read from v2.0 ledgers; nothing creates it any more.

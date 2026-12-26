@@ -1,4 +1,4 @@
-import type { Awaitable, MediaKind, MediaListing, SavedMedia, Sidecar } from "../../types.js";
+import type { Awaitable, MediaKind, MediaListing, MediaVersion, SavedMedia, Sidecar } from "../../types.js";
 
 /** Bytes in memory, or a download to pass along without holding it all. */
 export type MediaSource = Buffer | Response;
@@ -10,6 +10,7 @@ export interface SaveMediaInput {
   prefix: string;
   outputDir?: string; // absolute path override — file goes directly here, no kind subfolder
   index?: number;     // for variants: appends _optN
+  versionOf?: string; // the file this one was edited from; it joins that picture's versions
 }
 
 export interface StorageAdapter {
@@ -21,6 +22,14 @@ export interface StorageAdapter {
   readFileAsBase64(filePath: string): Promise<{ base64Data: string; mimeType: string } | null>;
   /** Part of a file, with its full size. Null when the file is gone. Length 0 just looks it up. */
   readRange(filePath: string, offset: number, length: number): Promise<{ bytes: Buffer; size: number; mimeType: string } | null>;
+  /** Every version of the picture a file belongs to, oldest first: just the file itself if it was never edited. */
+  versions(filePath: string): Promise<MediaVersion[]>;
+  /** Make a version the one shown for its picture. A new version is shown by itself. */
+  showVersion(filePath: string): Promise<void>;
+  /** A small copy of an image, where the storage can make one. */
+  readThumbnail?(filePath: string): Promise<{ bytes: Buffer; mimeType: string } | null>;
+  /** Where the user finds this file in the library page, if there is one. */
+  libraryLink?(filePath: string): string;
   /** What the Files API takes for this file: a path on disk, or its contents. Null when the file is gone. */
   uploadSource(filePath: string): Promise<string | Blob | null>;
   /** A link the user can open, where files aren't on their own disk. */

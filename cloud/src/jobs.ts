@@ -91,6 +91,19 @@ export async function registerCloudTools(server: ToolHost, env: Env, origin: str
   }, deps);
 }
 
+/** Run one tool for the library page, which uses the same editor as the card in Claude. */
+export async function callTool(env: Env, origin: string, name: string, args: unknown): Promise<unknown> {
+  let run: (() => Promise<unknown>) | undefined;
+  await registerCloudTools({
+    registerResource: (() => undefined) as never,
+    registerTool: ((tool: string, config: { inputSchema: { parse(value: unknown): unknown } }, handler: (args: unknown, extra: unknown) => Promise<unknown>) => {
+      if (tool === name) run = () => handler(config.inputSchema.parse(args), {});
+    }) as never,
+  }, env, origin);
+  if (!run) throw new Error(`No tool ${name}.`);
+  return run();
+}
+
 /** Ends a repeated tool call once its work has been picked up. */
 class WorkTaken extends Error {}
 
