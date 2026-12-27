@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import type { MediaKind, MediaListing, SavedMedia, Sidecar } from "../../types.js";
+import type { MediaKind, MediaListing, MediaVersion, SavedMedia, Sidecar } from "../../types.js";
 import type { SaveMediaInput, StateFiles, StorageAdapter } from "./types.js";
 
 const EXT_FROM_MIME: Record<string, string> = {
@@ -20,6 +20,10 @@ const KIND_FROM_EXT: Record<string, MediaKind> = {
   mp4: "video", webm: "video",
   wav: "audio", mp3: "audio", m4a: "audio", ogg: "audio",
 };
+
+/** Pictures that have been edited: their files, oldest first. Kept in .state/versions.json. */
+type Stacks = { files: string[]; shown: string }[];
+const STACKS = "versions.json";
 
 function timestamp(): string {
   return new Date().toISOString().replace(/[:.]/g, "-").replace("T", "_").slice(0, 23);
@@ -57,7 +61,38 @@ export class LocalDiskStorage implements StorageAdapter, StateFiles {
         filePath = path.join(dir, filename);
       }
     }
+    if (input.versionOf) await this.addVersion(path.resolve(input.versionOf), path.resolve(filePath));
     return { filePath, filename, mimeType: input.mimeType, url: null };
+  }
+
+  private async addVersion(source: string, file: string): Promise<void> {
+    const stacks = (await this.readState<Stacks>(STACKS)) ?? [];
+    let stack = stacks.find((s) => s.files.includes(source));
+    if (!stack) stacks.push((stack = { files: [source], shown: source }));
+    stack.files.push(file);
+    stack.shown = file;
+    await this.writeStateAtomic(STACKS, stacks);
+  }
+
+  async versions(filePath: string): Promise<MediaVersion[]> {
+    const own = path.resolve(filePath);
+    const stack = (await this.readState<Stacks>(STACKS))?.find((s) => s.files.includes(own)) ?? { files: [own], shown: own };
+    const found: MediaVersion[] = [];
+    for (const file of stack.files) {
+      const info = await this.readRange(file, 0, 0);
+      if (info) found.push({ filePath: file, mimeType: info.mimeType, size: info.size, shown: file === stack.shown, sidecar: (await this.readSidecar(file)) ?? undefined });
+    }
+    if (found.length && !found.some((v) => v.shown)) found[found.length - 1].shown = true; // the shown file was deleted
+    return found;
+  }
+
+  async showVersion(filePath: string): Promise<void> {
+    const own = path.resolve(filePath);
+    const stacks = (await this.readState<Stacks>(STACKS)) ?? [];
+    const stack = stacks.find((s) => s.files.includes(own));
+    if (!stack) return;
+    stack.shown = own;
+    await this.writeStateAtomic(STACKS, stacks);
   }
 
   private sidecarPath(mediaFilePath: string): string {

@@ -12,7 +12,7 @@ Formerly `gemini-media-mcp`. It started as an image-only server whose hook was t
 - **Persistent job registry** (`.state/jobs.json`) — survives a restart: batch jobs re-attach their pollers using the remote job name; interrupted image and video jobs are marked failed honestly instead of vanishing
 - **Auto-retry with backoff** on overload/quota/network errors (default 3 attempts, configurable). Video, music and speech requests that lose their connection midway are not resent, since Google may already have billed them
 - **Cost system** — every generating call returns an `estimated_cost`; calls above a threshold (default $1.00) require `confirm_cost: true`; `max_budget` trims variant/batch counts to fit; a spend ledger is queryable via `media_status` / `media_list_jobs`; optional INR display
-- **Image editor** — Edit on an image card opens it in full screen: paint an area or sketch the change, reshape it, remove the background, and repeat on the result. `media_open_editor` opens any local image there
+- **Image editor** — Edit on an image card opens it in full screen: paint an area or sketch the change, reshape it, remove the background, and repeat on the result. Every edit is a version of the same picture, so closing the editor loses nothing and any version can be picked again. `media_open_editor` opens any local image there
 - **Transparent PNGs** — `background: "transparent"` for new images or background removal
 - **Multi-turn refinement sessions** (`media_refine_image`) — iterate on an image across turns without re-sending it each time
 - **Sketch-over editing** — annotate a copy of an image (arrows, circles, notes) and `media_edit_image` interprets the markup as instructions

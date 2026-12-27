@@ -5,14 +5,14 @@ The same tools as the local version, for Claude on the web, phone and desktop. I
 | Part | Runs on |
 |---|---|
 | MCP server, sign-in, library page | Worker |
-| Files | R2 (10 GB included, kept until you delete them) |
+| Files | R2 (10 GB included, kept until you delete them for good) |
 | Jobs, sessions, file details | D1 |
 | Generation | Workflows |
 | Thumbnails | Images (5,000 new ones a month included) |
 
 - **Only you can sign in.** Approving a connection goes through Google, and only the account in `ALLOWED_GOOGLE_EMAIL` is accepted. Only Claude can connect.
 - **Daily cap.** `DAILY_CAP_USD` (default 5) counts estimated costs per UTC day. A request that would go over it is refused before anything is generated.
-- **Library page.** The server's address opens your files: preview them full size and step through with the arrows, download, upload, and sort them into folders. Log out there when you're on a shared computer. That ends the sign-in, but doesn't disconnect Claude.
+- **Library page.** The server's address opens your files: preview them full size and step through with the arrows, download, upload, edit, search, mark favourites, and sort them into folders. Edits stay together as versions of one picture. Deleted files wait in Deleted until you delete them for good. Log out there when you're on a shared computer. That ends the sign-in, but doesn't disconnect Claude.
 - **Your own images.** The server can't see your computer or files in a chat. Upload them on the library page, then ask Claude to use them. Any folder with images also works as a reference folder.
 - **File links** work for a day and need no sign-in, so treat them as shareable. Ask Claude for a fresh one any time.
 

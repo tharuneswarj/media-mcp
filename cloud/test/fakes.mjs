@@ -28,6 +28,7 @@ export function startFakes(port) {
       state.paid.push(body);
       if (body.includes("DROP")) return req.socket.destroy();
       if (body.includes("REFUSE")) return json({ error: { code: 400, status: "INVALID_ARGUMENT", message: "Not possible" } }, 400);
+      if (body.includes("BRIEF")) await new Promise((r) => setTimeout(r, 4_000));
       if (body.includes("SLOW")) await new Promise((r) => setTimeout(r, 45_000));
       if (!url.includes("interactions")) return json(image);
       const model = JSON.parse(body).model;

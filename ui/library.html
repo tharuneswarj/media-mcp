@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Media</title>
+<style nonce="__NONCE__">/*CSS*/</style>
+</head>
+<body>
+<div class="page" id="page">
+<nav class="side" aria-label="Library"><h1>Media</h1><div class="nav" id="kinds"></div><h2 class="quiet" id="folders-title">Folders</h2><div class="nav" id="folders"></div>
+<p class="quiet used" id="used"></p><form method="post" action="/logout"><button class="button flat" id="logout">Log out</button></form></nav>
+<main>
+<header class="phone-head"><h1>Media</h1><button class="button flat" id="select">Select</button><form method="post" action="/logout"><button class="button round" aria-label="Log out" id="logout-small"></button></form><button class="button solid round" data-upload aria-label="Upload"></button></header>
+<div class="top"><label class="search" id="search-box"><input id="search" type="search" placeholder="Search" aria-label="Search" autocomplete="off" enterkeyhint="search"></label><button class="button solid" data-upload>Upload</button></div>
+<p class="warning" id="warning" hidden></p>
+<div class="chips" id="chips"></div>
+<div id="items"></div>
+<div class="empty" id="empty" hidden><h2 id="empty-title"></h2><button class="button" id="empty-act"></button></div>
+</main>
+</div>
+<div class="bar" id="bar" hidden><strong id="count"></strong><div id="bar-acts"></div></div>
+<dialog id="viewer" aria-label="Preview"></dialog>
+<dialog id="editor" aria-label="Editor"></dialog>
+<dialog id="mover" class="sheet" aria-labelledby="mover-title"><header><h2 id="mover-title">Move to</h2></header><div id="targets"></div>
+<form id="new-folder"><input id="folder-name" aria-label="New folder" placeholder="New folder" maxlength="60" autocomplete="off"><button class="button">Create</button></form></dialog>
+<dialog id="upload" class="sheet" aria-labelledby="upload-title"><header><h2 id="upload-title">Upload</h2></header><form>
+<label class="drop" id="drop"><span id="chosen">Choose files or drop them here</span><input id="files" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/webm,audio/*,.json"></label>
+<label class="field">Folder, optional<input id="upload-folder" list="folder-names" maxlength="60" autocomplete="off"></label><datalist id="folder-names"></datalist>
+<p id="upload-status" class="quiet" role="status"></p><button class="button solid" id="send" disabled>Upload</button></form></dialog>
+<div class="toast" id="toast" role="status" popover="manual"><span></span><button type="button">Undo</button></div>
+<script type="application/json" id="data">__DATA__</script>
+<script type="module" nonce="__NONCE__">/*JS*/</script>
+</body>
+</html>

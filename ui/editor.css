@@ -1,0 +1,89 @@
+/* The editor and the parts it shares with the card and the library page. Colours come from the page's own tokens. */
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+button, input, textarea { font: inherit; color: inherit; margin: 0; }
+strong { font-weight: 500; }
+p { margin: 0; overflow-wrap: anywhere; }
+h1, h2, h3 { margin: 0; font-size: 16px; line-height: 24px; font-weight: 600; letter-spacing: -0.2px; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.quiet { color: var(--ink-2); font-size: 13px; line-height: 18px; }
+.bad { color: var(--bad); }
+.button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 44px; padding: 0 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--ink); font-weight: 500; white-space: nowrap; text-decoration: none; cursor: pointer; }
+.button:hover { background: var(--fill); }
+.button:disabled { opacity: 0.45; cursor: default; }
+.button.solid { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
+.button.solid:hover:not(:disabled) { opacity: 0.88; }
+.button.flat { border-color: transparent; background: none; }
+.button.flat:hover { background: var(--fill); }
+.button.round { width: 44px; padding: 0; border-radius: 50%; flex: none; }
+.button[aria-pressed="true"]:not(.heart) { border-color: var(--blue); background: var(--blue-soft); }
+.status { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; line-height: 18px; font-weight: 500; white-space: nowrap; color: var(--good); }
+.status svg { width: 16px; height: 16px; }
+.status.busy { color: var(--blue-text); }
+.status.busy::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--blue); animation: pulse 1.6s ease-in-out infinite; }
+.pulse { animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: 0.55; } }
+@media (prefers-reduced-motion: reduce) { .pulse, .status.busy::before { animation: none; } }
+
+.thumb { display: block; flex: none; width: 56px; height: 56px; object-fit: cover; border-radius: 8px; background: var(--fill); }
+.version { display: flex; align-items: center; gap: 12px; width: 100%; padding: 7px; border: 1px solid transparent; border-radius: 12px; background: none; text-align: left; }
+button.version { cursor: pointer; } button.version:hover { background: var(--fill); }
+.version[aria-pressed="true"], button.version[aria-pressed="true"]:hover { border-color: var(--blue); background: var(--blue-soft); }
+.version .words { min-width: 0; display: grid; gap: 1px; }
+.version .words .quiet { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.version.making .thumb { background: var(--fill-2); }
+.versions { display: flex; flex-direction: column; gap: 6px; min-height: 0; overflow: auto; }
+.version:focus-visible { outline-offset: -2px; }
+/* As a row of small pictures: always in the card, and in the other places on a phone. */
+.versions.strip { flex-direction: row; gap: 4px; overflow: auto hidden; scrollbar-width: none; }
+.strip .version { width: auto; flex: none; padding: 2px; border-width: 2px; border-radius: 11px; }
+.strip .version, .strip button.version[aria-pressed="true"] { background: none; }
+.strip .thumb { width: 52px; height: 52px; } .strip .words { display: none; }
+
+.editor { height: 100%; min-height: 460px; display: grid; grid-template-rows: 56px minmax(0, 1fr); background: var(--ground); color: var(--ink); font-size: 14px; line-height: 20px; }
+.editor > header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 12px 0 20px; }
+.editor > header h1 { font-size: 16px; line-height: 24px; letter-spacing: -0.2px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work { min-height: 0; display: grid; gap: 10px 20px; padding: 4px 20px 16px; grid-template-columns: minmax(0, 1fr) 264px; grid-template-rows: 24px minmax(0, 1fr) auto auto auto;
+  grid-template-areas: "stage head" "stage list" "draw list" "ask list" "options list"; }
+.work > .head { grid-area: head; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.work > .versions { grid-area: list; }
+.stage { grid-area: stage; position: relative; min-width: 0; min-height: 0; overflow: hidden; display: grid; place-items: center; border-radius: 12px; background: var(--fill); }
+.stage canvas { position: absolute; left: 50%; top: 50%; translate: -50% -50%; touch-action: none; cursor: crosshair; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+.stage canvas, .see-through { background: repeating-conic-gradient(light-dark(#d8d8d4, #55554f) 0 25%, light-dark(#fff, #3a3a36) 0 50%) 0 0 / 20px 20px; }
+.stage.busy canvas { cursor: progress; animation: pulse 1.6s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .stage.busy canvas { animation: none; opacity: 0.7; } }
+.stage .tag { position: absolute; left: 12px; top: 12px; padding: 4px 10px; border-radius: 6px; background: var(--ink); color: var(--on-ink); font-size: 13px; font-weight: 500; }
+.stage .note { position: relative; padding: 16px; text-align: center; color: var(--ink-2); }
+.tabs.segments { display: none; }
+.group { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.draw { grid-area: draw; } .draw .compare { margin-left: auto; touch-action: none; user-select: none; -webkit-user-select: none; }
+.draw input { width: 96px; min-width: 40px; height: 44px; accent-color: var(--ink); }
+.ask { grid-area: ask; display: flex; flex-wrap: wrap; gap: 8px; }
+.ask textarea { flex: 1; min-width: 0; width: 0; height: 48px; padding: 12px 14px; font-size: 16px; line-height: 22px; resize: none; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
+.ask textarea::placeholder { color: var(--ink-2); opacity: 1; }
+.ask .button { height: 48px; padding: 0 16px; }
+.ask .bad { flex: 0 0 100%; order: -1; }
+.options { grid-area: options; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; }
+.segments { display: flex; gap: 2px; padding: 3px; border-radius: 9px; background: var(--fill); }
+.segments button { height: 32px; min-width: 40px; padding: 0 9px; border: 0; border-radius: 6px; background: none; color: var(--ink-2); font-weight: 500; white-space: nowrap; cursor: pointer; }
+.segments button[aria-pressed="true"] { background: var(--surface); color: var(--ink); }
+.segments button:disabled { cursor: default; }
+.tick { display: inline-flex; align-items: center; gap: 8px; height: 38px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+.tick input { width: 18px; height: 18px; accent-color: var(--blue); }
+.work .phone { display: none; }
+@media (max-width: 720px) {
+  .editor > header { padding: 0 8px 0 16px; }
+  .work { gap: 10px; padding: 0 16px 12px; grid-template-columns: minmax(0, 1fr); grid-template-rows: 20px minmax(120px, 1fr) auto auto 44px auto; grid-template-areas: "head" "stage" "list" "tabs" "tools" "ask"; }
+  .work .wide { display: none; } .work .phone { display: revert; }
+  .work > .versions { margin: 0 -4px; }
+  .tabs.segments { grid-area: tabs; display: flex; justify-content: space-between; }
+  .tabs.segments button, .options .segments button { height: 38px; }
+  .options .segments { width: 100%; justify-content: space-between; } .options .segments button { min-width: 36px; padding: 0 5px; }
+  .draw .button { padding: 0 10px; } .draw input { width: 64px; flex: 0 1 64px; }
+  .draw, .options { grid-area: tools; } .options > * { display: none; }
+  .work:not([data-tab="Draw"]) .draw, .work[data-tab="Draw"] .options { display: none; }
+  .work[data-tab="Shape"] .shape, .work[data-tab="Size"] .size { display: flex; flex: 1; } .work[data-tab="Background"] .cut { display: inline-flex; }
+  .group.shape, .group.size { gap: 0; }
+  .ask textarea { height: 62px; padding: 8px 12px; } .ask .button { height: 62px; }
+}

@@ -1,6 +1,7 @@
 /** Media files in R2, with one D1 row each for listing, sizes and generation details. */
-import type { MediaKind, MediaListing, SavedMedia, Sidecar } from "../../src/types.js";
+import type { MediaKind, MediaListing, MediaVersion, SavedMedia, Sidecar } from "../../src/types.js";
 import type { SaveMediaInput, StorageAdapter } from "../../src/core/storage/types.js";
+import type { LibraryChange, LibraryItem } from "../../ui/library-data.js";
 import type { Env } from "./env.js";
 import { sign, verify } from "./signing.js";
 
@@ -22,10 +23,11 @@ export function cleanPath(path: string): string {
   return path.split(/[\\/]+/).map((p) => p.replace(/[^\p{L}\p{N}._ -]+/gu, "-").replace(/^[.\s]+/, "").trim()).filter(Boolean).join("/");
 }
 
-interface Row { path: string; kind: MediaKind; mime: string; size: number; created: string; sidecar: string | null; folder: string }
-
-/** One file on the library page. */
-export interface LibraryFile { path: string; kind: MediaKind; size: number; created: Date; prompt?: string; model?: string; url: string; thumbnail: string }
+interface Row {
+  path: string; kind: MediaKind; mime: string; size: number; created: string; sidecar: string | null; folder: string;
+  stack: string; chosen: string; favourite: number; deleted: string | null; // see migrations/0004_versions.sql
+}
+const lastChosen = (rows: { chosen: string }[]) => rows.reduce((best, r, i) => (r.chosen >= rows[best].chosen ? i : best), 0);
 
 const thumbnailKey = (path: string) => `.thumbnails/${path}.webp`;
 const THUMBNAIL_WIDTH = 520;
@@ -37,18 +39,24 @@ export class CloudStorage implements StorageAdapter {
   readonly rootDir = "";
   constructor(private env: Env, private origin: string) {}
 
-  /** Tools and people may pass a file's path or its link. Only recorded media can be opened. */
-  private async find(path: string): Promise<Row | null> {
-    let key = path;
+  /** Tools and people may pass a file's path or its link. */
+  private key(path: string): string {
     if (path.startsWith(`${this.origin}/f/`)) {
-      try { key = decodeURIComponent(new URL(path).pathname.slice(3)); } catch { return null; }
+      try { return decodeURIComponent(new URL(path).pathname.slice(3)); } catch { return ""; }
     }
-    return this.env.DB.prepare("SELECT * FROM media WHERE path = ?").bind(key.replace(/^\/+/, "")).first<Row>();
+    return path.replace(/^\/+/, "");
   }
 
-  private async record(path: string, mime: string, kind: MediaKind, size: number, folder: string): Promise<void> {
-    await this.env.DB.prepare("INSERT OR REPLACE INTO media (path, kind, mime, size, created, folder) VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(path, kind, mime, size, new Date().toISOString(), folder).run();
+  /** Only recorded media can be opened, and not what is in Deleted. */
+  private async find(path: string): Promise<Row | null> {
+    return this.env.DB.prepare("SELECT * FROM media WHERE path = ? AND deleted IS NULL").bind(this.key(path)).first<Row>();
+  }
+
+  /** An edit takes its place among the versions of its picture. */
+  private async record(path: string, mime: string, kind: MediaKind, size: number, folder: string, source?: Row | null): Promise<void> {
+    const now = new Date().toISOString();
+    await this.env.DB.prepare("INSERT OR REPLACE INTO media (path, kind, mime, size, created, chosen, folder, stack, favourite) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)")
+      .bind(path, kind, mime, size, now, source?.folder ?? folder, source?.stack ?? path, source?.favourite ?? 0).run();
   }
 
   async saveMedia(input: SaveMediaInput): Promise<SavedMedia> {
@@ -63,7 +71,7 @@ export class CloudStorage implements StorageAdapter {
       ? (input.bytes.body && input.bytes.headers.get("content-length") && !input.bytes.headers.get("content-encoding") ? input.bytes.body : await input.bytes.arrayBuffer())
       : input.bytes;
     const stored = await this.env.MEDIA.put(filePath, body as ReadableStream | ArrayBuffer, { httpMetadata: { contentType: input.mimeType } });
-    await this.record(filePath, input.mimeType, input.kind, stored.size, folderName(input.outputDir ?? ""));
+    await this.record(filePath, input.mimeType, input.kind, stored.size, folderName(input.outputDir ?? ""), input.versionOf ? await this.find(input.versionOf) : null);
     return { filePath, filename, mimeType: input.mimeType, url: await this.link(filePath) };
   }
 
@@ -80,37 +88,89 @@ export class CloudStorage implements StorageAdapter {
     if (!type || !file) return null;
     const dir = `uploads/${folder ? `${folder}/` : ""}`;
     // A second photo.png must not replace the first.
-    const path = (await this.find(dir + file)) ? `${dir}${file.replace(/(\.[^.]+)$/, `-${crypto.randomUUID().slice(0, 6)}$1`)}` : dir + file;
+    const path = (await this.env.MEDIA.head(dir + file)) ? `${dir}${file.replace(/(\.[^.]+)$/, `-${crypto.randomUUID().slice(0, 6)}$1`)}` : dir + file;
     const stored = await this.env.MEDIA.put(path, body, { httpMetadata: { contentType: type.mime } });
     await this.record(path, type.mime, type.kind, stored.size, folder);
     return path;
   }
 
-  async remove(paths: string[]): Promise<void> {
-    const known = (await Promise.all(paths.map((p) => this.find(p)))).filter((row) => row !== null).map((row) => row.path);
-    if (!known.length) return;
-    await this.env.MEDIA.delete([...known, ...known.map(thumbnailKey)]);
-    await this.env.DB.batch(known.map((path) => this.env.DB.prepare("DELETE FROM media WHERE path = ?").bind(path)));
+  /** Delete items for good, with all their versions. Only what is in Deleted. */
+  async remove(ids: string[]): Promise<void> {
+    const { results } = await this.env.DB.prepare("SELECT path FROM media WHERE deleted IS NOT NULL AND stack IN (SELECT value FROM json_each(?))").bind(JSON.stringify(ids)).all<{ path: string }>();
+    const paths = results.map((r) => r.path);
+    for (let i = 0; i < paths.length; i += 500) { // R2 takes 1,000 keys at a time
+      const some = paths.slice(i, i + 500);
+      await this.env.MEDIA.delete([...some, ...some.map(thumbnailKey)]);
+      await this.env.DB.prepare("DELETE FROM media WHERE path IN (SELECT value FROM json_each(?))").bind(JSON.stringify(some)).run();
+    }
   }
 
-  /** Put files in a folder, or in none. */
-  async move(paths: string[], folder: string): Promise<void> {
-    if (paths.length) await this.env.DB.batch(paths.map((path) => this.env.DB.prepare("UPDATE media SET folder = ? WHERE path = ?").bind(folder, path)));
+  async change({ ids, folder, favourite, deleted, shown }: LibraryChange): Promise<void> {
+    await this.env.DB.prepare(
+      `UPDATE media SET folder = COALESCE(?2, folder), favourite = COALESCE(?3, favourite),
+         deleted = CASE ?4 WHEN 1 THEN COALESCE(deleted, ?5) WHEN 0 THEN NULL ELSE deleted END
+       WHERE stack IN (SELECT value FROM json_each(?1))`
+    ).bind(JSON.stringify(ids), folder ?? null, favourite === undefined ? null : Number(favourite), deleted === undefined ? null : Number(deleted), new Date().toISOString()).run();
+    if (shown !== undefined) await this.showVersion(shown);
   }
 
-  /** What the library page shows: one folder's files ("" for those in none), newest first. */
-  async library(opts: { folder: string; kind?: MediaKind; limit: number }): Promise<LibraryFile[]> {
-    const { results } = await this.env.DB.prepare("SELECT * FROM media WHERE folder = ?1 AND (?2 IS NULL OR kind = ?2) ORDER BY created DESC LIMIT ?3")
-      .bind(opts.folder, opts.kind ?? null, opts.limit).all<Row>();
-    return Promise.all(results.map(async (r) => {
-      const sidecar = r.sidecar ? (JSON.parse(r.sidecar) as Sidecar) : undefined;
-      const url = await this.link(r.path);
-      return { path: r.path, kind: r.kind, size: r.size, created: new Date(r.created), prompt: sidecar?.prompt, model: sidecar?.model, url, thumbnail: url.replace("/f/", "/t/") };
-    }));
+  async versions(path: string): Promise<MediaVersion[]> {
+    const { results } = await this.env.DB.prepare("SELECT * FROM media WHERE deleted IS NULL AND stack = (SELECT stack FROM media WHERE path = ?) ORDER BY created, path").bind(this.key(path)).all<Row>();
+    const shown = lastChosen(results);
+    return results.map((r, i) => ({ filePath: r.path, mimeType: r.mime, size: r.size, shown: i === shown, sidecar: r.sidecar ? (JSON.parse(r.sidecar) as Sidecar) : undefined }));
+  }
+
+  async showVersion(path: string): Promise<void> {
+    await this.env.DB.prepare("UPDATE media SET chosen = ? WHERE path = ?").bind(new Date().toISOString(), this.key(path)).run();
+  }
+
+  async readThumbnail(path: string): Promise<{ bytes: Buffer; mimeType: string } | null> {
+    const row = await this.find(path);
+    const small = row?.kind === "image" ? await this.thumbnail(row.path) : null;
+    return small && { bytes: Buffer.from(await small.arrayBuffer()), mimeType: "image/webp" };
+  }
+
+  libraryLink(path: string): string {
+    return `${this.origin}/?${new URLSearchParams({ open: path })}`;
+  }
+
+  /** Everything the library page shows, newest first. */
+  async library(): Promise<LibraryItem[]> {
+    interface Found extends Omit<Row, "sidecar"> { note: string | null; source: string | null; resolution: string | null; shape: string | null; seconds: number | null }
+    const [{ results }, running] = await Promise.all([
+      // The job has the request as the user wrote it; the sidecar has what was sent to Google.
+      this.env.DB.prepare(
+        `SELECT m.path, m.kind, m.size, m.created, m.chosen, m.folder, m.stack, m.favourite, m.deleted,
+           substr(COALESCE(json_extract(j.data, '$.prompt'), json_extract(m.sidecar, '$.prompt')), 1, 400) AS note,
+           json_extract(m.sidecar, '$.source_files[0]') AS source, json_extract(m.sidecar, '$.params.resolution') AS resolution, json_extract(m.sidecar, '$.params.aspect_ratio') AS shape,
+           COALESCE(json_extract(m.sidecar, '$.params.total_seconds'), json_extract(m.sidecar, '$.params.duration_seconds')) AS seconds
+         FROM media m LEFT JOIN jobs j ON j.id = json_extract(m.sidecar, '$.job_id') ORDER BY m.created, m.path`
+      ).all<Found>(),
+      this.env.DB.prepare("SELECT json_extract(data, '$.meta.versionOf') AS source, substr(json_extract(data, '$.prompt'), 1, 400) AS note FROM jobs WHERE state IN ('pending', 'running', 'retrying') AND created > ?")
+        .bind(new Date(Date.now() - 3600_000).toISOString()).all<{ source: string | null; note: string }>(),
+    ]);
+    const stacks = new Map<string, Found[]>();
+    for (const row of results) {
+      const stack = stacks.get(row.stack);
+      if (stack) stack.push(row); else stacks.set(row.stack, [row]);
+    }
+    const making = new Map(running.results.filter((r) => r.source).map((r) => [this.key(r.source as string), r.note]));
+    return [...stacks].map(([id, rows]) => {
+      const first = rows[0], last = rows[rows.length - 1], shown = lastChosen(rows), of = rows[shown];
+      return {
+        id, kind: first.kind, name: first.note || (first.path.split("/").at(-1) ?? first.path), folder: last.folder, favourite: !!last.favourite, deleted: !!first.deleted,
+        updated: last.created, shown, making: rows.map((r) => making.get(r.path)).find((note) => note !== undefined),
+        resolution: of.resolution ?? undefined, seconds: of.seconds ?? undefined, shape: of.shape ?? undefined,
+        versions: rows.map((r, i) => {
+          const from = r.source ? rows.findIndex((o) => o.path === this.key(r.source as string)) : -1;
+          return { path: r.path, size: r.size, created: r.created, note: r.note ?? "", ...(from >= 0 && from < i - 1 ? { from } : {}) };
+        }),
+      };
+    }).sort((a, b) => (a.updated < b.updated ? 1 : -1));
   }
 
   async folders(kind?: MediaKind): Promise<{ name: string; count: number }[]> {
-    const { results } = await this.env.DB.prepare("SELECT folder AS name, COUNT(*) AS count FROM media WHERE folder <> '' AND (?1 IS NULL OR kind = ?1) GROUP BY folder ORDER BY folder COLLATE NOCASE")
+    const { results } = await this.env.DB.prepare("SELECT folder AS name, COUNT(*) AS count FROM media WHERE folder <> '' AND deleted IS NULL AND (?1 IS NULL OR kind = ?1) GROUP BY folder ORDER BY folder COLLATE NOCASE")
       .bind(kind ?? null).all<{ name: string; count: number }>();
     return results;
   }
@@ -167,16 +227,16 @@ export class CloudStorage implements StorageAdapter {
     }
   }
 
-  /** Answer a file link (/f/) or its thumbnail (/t/). Supports ranges, which video players need. */
-  async serve(request: Request): Promise<Response> {
+  /** Answer a file link (/f/) or its thumbnail (/t/), which needs a signature unless the owner is signed in. Supports ranges, which video players need. */
+  async serve(request: Request, owner: boolean): Promise<Response> {
     const url = new URL(request.url);
     const path = decodeURIComponent(url.pathname.slice(3)), expires = Number(url.searchParams.get("e"));
-    if (!(expires > Date.now() / 1000) || !(await verify(this.env.SIGNING_KEY, "file", `${path}\n${expires}`, url.searchParams.get("s") ?? ""))) {
+    if (!owner && (!(expires > Date.now() / 1000) || !(await verify(this.env.SIGNING_KEY, "file", `${path}\n${expires}`, url.searchParams.get("s") ?? "")))) {
       return new Response("This link has expired. Ask Claude for a new one.", { status: 403 });
     }
     const small = url.pathname.startsWith("/t/") ? await this.thumbnail(path) : null;
     if (small) return new Response(small.body, { headers: { "content-type": "image/webp", "cache-control": "private, max-age=86400", "x-content-type-options": "nosniff" } });
-    const object = await this.env.MEDIA.get(path, { range: request.headers });
+    const object = typeOf(path) && (await this.env.MEDIA.get(path, { range: request.headers })); // not brands.json or a job's own files
     if (!object) return new Response("This file has been deleted.", { status: 404 });
     const headers = new Headers({
       "content-type": typeOf(path)?.mime ?? "application/octet-stream", "accept-ranges": "bytes", etag: object.httpEtag,
@@ -214,7 +274,7 @@ export class CloudStorage implements StorageAdapter {
     const dir = cleanPath(opts.outputDir ?? "");
     const type = opts.type && opts.type !== "all" ? opts.type : null;
     const { results } = await this.env.DB.prepare(
-      "SELECT * FROM media WHERE (?1 IS NULL OR kind = ?1) AND (?2 = '' OR folder = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/') ORDER BY created DESC LIMIT ?3"
+      "SELECT * FROM media WHERE deleted IS NULL AND (?1 IS NULL OR kind = ?1) AND (?2 = '' OR folder = ?2 OR substr(path, 1, length(?2) + 1) = ?2 || '/') ORDER BY created DESC LIMIT ?3"
     ).bind(type, dir, opts.limit).all<Row>();
     return results.map((r) => ({
       filename: r.path.split("/").at(-1) ?? r.path, filePath: r.path, kind: r.kind, size: r.size, created: new Date(r.created),

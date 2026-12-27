@@ -3,15 +3,17 @@
  *   /mcp                              the MCP server, behind OAuth
  *   /authorize, /callback, /token …   connecting Claude: approve, then sign in with Google
  *   /                                 the library: preview, upload, organize and delete files
- *   /f/… and /t/…                     links to files and their thumbnails, signed and valid for a day
+ *   /api/…                            what the library page calls
+ *   /f/… and /t/…                     files and their thumbnails, for the signed-in owner or by a signed link, valid for a day
  */
 import { AuthorizationError, CimdFetchError, OAuthProvider } from "@cloudflare/workers-oauth-provider";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { SERVER_INFO } from "../../src/server.js";
+import type { LibraryData } from "../../ui/library-data.js";
 import type { Env } from "./env.js";
 import { googleUrl, isOwner } from "./google.js";
-import { registerCloudTools } from "./jobs.js";
+import { callTool, registerCloudTools } from "./jobs.js";
 import { consentPage, libraryPage, messagePage, signInPage } from "./pages.js";
 import { cookie, endSession, readCookie, signedIn, startSession } from "./session.js";
 import { CloudStorage, folderName } from "./storage.js";
@@ -23,7 +25,7 @@ export { MediaJobs } from "./jobs.js";
 
 const LOGIN_COOKIE = "__Host-media-login";
 const FONTS: Record<string, ArrayBuffer> = { "/fonts/geist-400.woff2": geist400, "/fonts/geist-500.woff2": geist500, "/fonts/geist-600.woff2": geist600 };
-const FILES_SHOWN = 100, MOST_AT_ONCE = 100;
+const EDITOR_TOOLS = new Set(["media_open_editor", "media_card_state", "media_card_edit", "media_card_show"]);
 const redirect = (location: string, headers = new Headers()) => {
   headers.set("location", location);
   return new Response(null, { status: 302, headers });
@@ -86,30 +88,48 @@ async function callback(request: Request, env: Env, origin: string): Promise<Res
   return redirect(redirectTo, headers);
 }
 
-async function library(request: Request, env: Env, url: URL): Promise<Response> {
-  if (!(await signedIn(request, env))) return signInPage();
-  const storage = new CloudStorage(env, url.origin);
-  const folder = folderName(url.searchParams.get("folder") ?? "");
-  const kind = (["image", "video", "audio"] as const).find((k) => k === url.searchParams.get("kind"));
-  const shown = Math.min(1000, Math.max(FILES_SHOWN, Math.floor(Number(url.searchParams.get("show"))) || 0));
-  const [found, folders, usage] = await Promise.all([storage.library({ folder, kind, limit: shown + 1 }), storage.folders(), storage.usage()]);
-  return libraryPage({
-    files: found.slice(0, shown), folders, folder, kind, usage,
-    more: found.length > shown ? shown + FILES_SHOWN : undefined,
-    timeZone: (request.cf?.timezone as string | undefined) ?? "UTC",
-  });
+async function libraryData(env: Env, origin: string): Promise<LibraryData> {
+  const storage = new CloudStorage(env, origin);
+  const [items, usage] = await Promise.all([storage.library(), storage.usage()]);
+  return { items, ...usage };
+}
+
+/** What the library page asks for. All of it needs the owner's sign-in, and changes only from the page itself. */
+async function api(request: Request, env: Env, url: URL): Promise<Response> {
+  if (!(await signedIn(request, env))) return new Response("Sign in again.", { status: 401 });
+  if (request.method === "GET") {
+    if (url.pathname === "/api/library") return Response.json(await libraryData(env, url.origin), { headers: { "cache-control": "no-store" } });
+    if (url.pathname === "/api/link") return new Response(await new CloudStorage(env, url.origin).link(url.searchParams.get("path") ?? ""), { headers: { "cache-control": "no-store" } });
+    return new Response("Not found", { status: 404 });
+  }
+  if (request.headers.get("origin") !== url.origin) return new Response("Wrong origin.", { status: 403 });
+  if (url.pathname === "/api/files") return files(request, env, url);
+  if (url.pathname === "/api/tool" && request.method === "POST") {
+    const { name, args } = await request.json<{ name?: string; args?: unknown }>();
+    if (!name || !EDITOR_TOOLS.has(name)) return new Response("Not found", { status: 404 });
+    try {
+      return Response.json(await callTool(env, url.origin, name, args));
+    } catch (err) { // the daily cap, or a request that makes no sense
+      return Response.json({ isError: true, content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }] });
+    }
+  }
+  return new Response("Not found", { status: 404 });
 }
 
 async function files(request: Request, env: Env, url: URL): Promise<Response> {
-  if (!(await signedIn(request, env))) return new Response("Sign in again.", { status: 401 });
-  if (request.headers.get("origin") !== url.origin) return new Response("Wrong origin.", { status: 403 });
   const storage = new CloudStorage(env, url.origin);
   if (request.method === "DELETE" || request.method === "PATCH") {
-    const body = await request.json<{ paths?: unknown; folder?: unknown }>().catch(() => ({}) as { paths?: unknown; folder?: unknown });
-    const paths = Array.isArray(body.paths) ? body.paths.filter((p) => typeof p === "string") : [];
-    if (!paths.length || paths.length > MOST_AT_ONCE) return new Response(`Choose 1 to ${MOST_AT_ONCE} files.`, { status: 400 });
-    if (request.method === "DELETE") await storage.remove(paths);
-    else await storage.move(paths, folderName(String(body.folder ?? "")));
+    const body = await request.json<Record<string, unknown>>().catch((): Record<string, unknown> => ({}));
+    const ids = Array.isArray(body.ids) ? body.ids.filter((p) => typeof p === "string") : [];
+    if (!ids.length) return new Response("Choose a file.", { status: 400 });
+    if (request.method === "DELETE") await storage.remove(ids);
+    else {
+      const flag = (value: unknown) => (typeof value === "boolean" ? value : undefined);
+      await storage.change({
+        ids, favourite: flag(body.favourite), deleted: flag(body.deleted),
+        folder: typeof body.folder === "string" ? folderName(body.folder) : undefined, shown: typeof body.shown === "string" ? body.shown : undefined,
+      });
+    }
     return new Response(null, { status: 204 });
   }
   if (request.method !== "PUT" || !request.body) return new Response("Nothing to upload.", { status: 400 });
@@ -128,21 +148,25 @@ const site = {
     try {
       if (url.pathname === "/authorize") return await authorize(request, env, url.origin);
       if (url.pathname === "/callback") return await callback(request, env, url.origin);
-      if (url.pathname === "/api/files") return await files(request, env, url);
+      if (url.pathname.startsWith("/api/")) return await api(request, env, url);
       if (url.pathname === "/logout" && request.method === "POST") {
         if (request.headers.get("origin") !== url.origin) return new Response("Wrong origin.", { status: 403 });
         // Also drops the files this browser has cached.
         return redirect("/", new Headers([["set-cookie", await endSession(request, env)], ["clear-site-data", '"cache"']]));
       }
       if (request.method !== "GET") return new Response(null, { status: 405 });
-      if (/^\/[ft]\//.test(url.pathname)) return await new CloudStorage(env, url.origin).serve(request);
+      if (/^\/[ft]\//.test(url.pathname)) {
+        const owner = !url.searchParams.has("s") && (await signedIn(request, env));
+        return await new CloudStorage(env, url.origin).serve(request, owner);
+      }
       if (url.pathname === "/login") {
         const state = `library.${crypto.randomUUID()}`;
         return redirect(googleUrl(env, url.origin, state), new Headers([["set-cookie", cookie(LOGIN_COOKIE, state, 600)]]));
       }
       const font = FONTS[url.pathname];
       if (font) return new Response(font, { headers: { "content-type": "font/woff2", "cache-control": "public, max-age=31536000, immutable" } });
-      return url.pathname === "/" ? await library(request, env, url) : new Response("Not found", { status: 404 });
+      if (url.pathname !== "/") return new Response("Not found", { status: 404 });
+      return (await signedIn(request, env)) ? libraryPage(await libraryData(env, url.origin)) : signInPage();
     } catch (err) {
       if (err instanceof AuthorizationError && err.redirectTo) return Response.redirect(err.redirectTo, 302);
       if (err instanceof AuthorizationError) return messagePage("Couldn't connect", err.description);

@@ -159,7 +159,7 @@ Background removal: background:'transparent' with "Keep the subject exactly as i
       makePromise: () => generateImageContent(deps, { prompt: merged.prompt, images }, opts),
       prefix: merged.prefix ?? "edited",
       outputDir: merged.output_dir,
-      prompt: merged.prompt, model, estimatedCost: est, sourceFiles: paths,
+      prompt: merged.prompt, model, estimatedCost: est, sourceFiles: paths, versionOf: paths.length === 1 ? paths[0] : undefined,
       params: { aspect_ratio: merged.aspect_ratio, resolution: merged.resolution, background, brand: params.brand, source_images: paths },
     });
   });
@@ -299,7 +299,8 @@ If the upstream session expires, the tool automatically restarts from the last o
     if (typeof merged === "string") return errorResult(merged);
     // Continuation turns run on the SESSION's model (refineImage chains it regardless of the
     // model param) — price and record against that, not whatever the caller passed this turn.
-    const sessionModel = params.session_id ? (await deps.sessions.get(params.session_id))?.model : undefined;
+    const session = params.session_id ? await deps.sessions.get(params.session_id) : undefined;
+    const sessionModel = session?.model, source = session?.lastOutputPath ?? params.image_path;
     const picked = pickModel(merged, { model: sessionModel ?? params.model, background: params.background });
     if (typeof picked === "string") return errorResult(picked);
     const { background } = picked;
@@ -322,7 +323,7 @@ If the upstream session expires, the tool automatically restarts from the last o
         return r.result;
       },
       prefix: merged.prefix ?? "refined", outputDir: merged.output_dir,
-      prompt: params.instruction, model, estimatedCost: est,
+      prompt: params.instruction, model, estimatedCost: est, sourceFiles: source ? [source] : undefined, versionOf: source,
       params: { aspect_ratio: merged.aspect_ratio, resolution: merged.resolution, background, refinement: true },
       // The session id lands in the job, so a lost response is recoverable via media_get_job.
       after: async ({ interactionId }, saved) => {

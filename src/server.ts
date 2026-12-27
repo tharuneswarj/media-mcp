@@ -24,7 +24,7 @@ export function registerTools(host: ToolHost, deps: Deps): void {
   registerEditor(server, deps);
 }
 
-export const SERVER_INFO = { name: "media-mcp", version: "3.3.0" };
+export const SERVER_INFO = { name: "media-mcp", version: "3.4.0" };
 
 export function buildServer(deps: Deps): McpServer {
   const server = new McpServer(SERVER_INFO);

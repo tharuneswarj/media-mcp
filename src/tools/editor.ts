@@ -12,7 +12,7 @@ import type { Deps } from "../types.js";
 import { ASPECT_RATIOS, IMAGE_MODELS } from "../constants.js";
 import { estimateCost } from "../core/cost.js";
 import { generateImageContent, type ImageInput } from "../core/gemini/images.js";
-import { APP_ONLY, CARD_META, EDITOR_SIZES } from "./card.js";
+import { APP_ONLY, CARD_META, EDITOR_SIZES, versionPath } from "./card.js";
 import { errorResult, jsonBlock, runInteractiveImage } from "./shared.js";
 
 const MODEL = IMAGE_MODELS["nano-banana-3"].id;
@@ -52,15 +52,15 @@ Use when the user wants to mark up, draw on or correct an image by hand. Results
       meta: { params: { source_images: [image_path] } },
     });
     await deps.registry.update(job.id, { state: "complete", outputs: [image_path] });
-    return { content: [jsonBlock({ status: "open", job_id: job.id, note: "The image is shown to the user with an Edit button. Edits they make there save as new files." })] };
+    return { content: [jsonBlock({ status: "open", job_id: job.id, note: "The image is shown to the user with an Edit button. Edits they make there save as new files, kept together as versions of this image." })] };
   });
 
   server.registerTool("media_card_edit", {
     title: "Result card: edit",
     description: "Used by the image editor when the user presses Apply. Not for direct use; call media_edit_image instead.",
-    // The source is addressed by job and position, never by path, like media_card_file.
+    // The source is one of the versions of a job's image, like in media_card_file.
     inputSchema: z.object({
-      job_id: z.string(), index: z.number().int().min(0),
+      job_id: z.string(), index: z.number().int().min(0), path: z.string().optional(),
       instruction: z.string().trim().min(1).max(4000).optional(),
       mask: z.string().max(MAX_MARKUP_CHARS).startsWith(PNG_START).optional(),
       marked: z.string().max(MAX_MARKUP_CHARS).optional(),
@@ -75,7 +75,7 @@ Use when the user wants to mark up, draw on or correct an image by hand. Results
     if (r.mask && r.marked) return errorResult("Send a mask or a marked copy, not both.");
     if ((r.mask || r.marked) && !r.instruction) return errorResult("Say what to change in the marked area.");
     if (!r.instruction && !r.aspect_ratio && !r.remove_background) return errorResult("Nothing to change.");
-    const path = (await deps.registry.get(r.job_id))?.outputs.at(r.index);
+    const path = await versionPath(deps, r);
     const source = path ? await deps.storage.readFileAsBase64(path) : null;
     if (!path || !source) return errorResult("The file has been moved or deleted.");
 
@@ -86,7 +86,7 @@ Use when the user wants to mark up, draw on or correct an image by hand. Results
     const label = r.instruction ?? [r.remove_background && "Remove the background", r.aspect_ratio && `Reshape to ${r.aspect_ratio}`].filter(Boolean).join(", ");
     return runInteractiveImage(deps, {
       makePromise: () => generateImageContent(deps, { prompt: editPrompt(r), images }, { model: MODEL, aspectRatio: r.aspect_ratio, resolution: r.resolution, background }),
-      prefix: "edited", prompt: label, model: MODEL, sourceFiles: [path],
+      prefix: "edited", prompt: label, model: MODEL, sourceFiles: [path], versionOf: path,
       estimatedCost: estimateCost({ kind: "image", model: MODEL, resolution: r.resolution }),
       params: { aspect_ratio: r.aspect_ratio, resolution: r.resolution, background, source_images: [path], masked: !!r.mask || undefined },
       waitMs: 0, // the editor polls the job, so a slow edit can't hit the host's tool timeout

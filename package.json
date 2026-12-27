@@ -1,6 +1,6 @@
 {
   "name": "media-mcp",
-  "version": "3.3.0",
+  "version": "3.4.0",
   "description": "Media generation MCP server — images, video (Omni), music, TTS, batch — with persistent jobs and cost controls",
   "type": "module",
   "bin": { "media-mcp": "dist/index.js" },
